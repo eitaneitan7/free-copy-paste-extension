@@ -2,6 +2,8 @@
  * Free Copy/Paste — MAIN-world content script (runs at document_start).
  *
  * Defeats the common ways sites block copy/paste/selection:
+ *   0. Neuter preventDefault() for these events (timing-independent: even a
+ *      blocker that registered before us can no longer cancel the action).
  *   1. Kill the relevant events in the CAPTURE phase before page handlers run.
  *   2. Drop any new listeners the page tries to register for those events.
  *   3. Null out inline on* handlers (and keep nulling them, since pages reset them).
@@ -23,6 +25,45 @@
   ];
   var BLOCKED_SET = Object.create(null);
   for (var i = 0; i < BLOCKED.length; i++) BLOCKED_SET[BLOCKED[i]] = true;
+
+  function isBlocked(evt) {
+    try {
+      return !!(evt && typeof evt.type === "string" && BLOCKED_SET[evt.type.toLowerCase()]);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  // --- 0. Timing-independent: make preventDefault() a no-op for these events ---
+  // This is the key defense against blockers (e.g. Teams web) that registered
+  // their paste/copy listeners BEFORE our script ran. Even when their handler
+  // fires and calls e.preventDefault(), the browser's default action proceeds.
+  try {
+    var EP = Event.prototype;
+    var origPreventDefault = EP.preventDefault;
+    EP.preventDefault = function () {
+      if (isBlocked(this)) return; // ignore attempts to cancel clipboard/selection events
+      return origPreventDefault.apply(this, arguments);
+    };
+    try {
+      EP.preventDefault.toString = function () { return origPreventDefault.toString(); };
+    } catch (_) {}
+
+    // Some blockers use the legacy `event.returnValue = false` instead of preventDefault().
+    var rvDesc = Object.getOwnPropertyDescriptor(EP, "returnValue");
+    if (rvDesc && rvDesc.set && rvDesc.configurable) {
+      var origRvSet = rvDesc.set;
+      Object.defineProperty(EP, "returnValue", {
+        configurable: true,
+        enumerable: rvDesc.enumerable,
+        get: rvDesc.get,
+        set: function (v) {
+          if (v === false && isBlocked(this)) return; // ignore the cancel
+          return origRvSet.call(this, v);
+        }
+      });
+    }
+  } catch (_) {}
 
   // --- 1. Capture-phase killers: stop the page's handlers from ever seeing the event ---
   try {
