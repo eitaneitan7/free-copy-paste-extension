@@ -1,19 +1,20 @@
 /*
  * Free Copy/Paste — MAIN-world content script (runs at document_start).
  *
- * Strategy depends on the event type:
+ * How it unblocks, by event type:
  *
- *   CLIPBOARD events (copy / cut / paste): be GENTLE. Rich editors (Teams,
- *   Outlook, etc.) use their OWN copy/paste listeners to move text in and out
- *   of the editor — if we drop or stop those, paste silently does nothing.
- *   So for these we ONLY neuter preventDefault()/returnValue, which defangs a
- *   blocker (it can no longer cancel the action) while leaving the editor's
- *   real handler free to insert the pasted content. This mimics manually
- *   deleting just the *blocking* listener in DevTools.
+ *   CLIPBOARD events (copy / cut / paste): blockers attach their handler to
+ *   window / document (a page-wide "cancel all pastes"), while rich editors
+ *   (Teams, Outlook, etc.) attach their *real* paste handler to the editable
+ *   ELEMENT. So we drop clipboard listeners ONLY when they target window or
+ *   document — killing the blocker at the source, exactly like deleting it in
+ *   DevTools — and we leave element-level listeners alone so paste still
+ *   inserts. We never let the blocker run, so there is no "org doesn't allow"
+ *   popup.
  *
- *   SELECTION/MENU events (contextmenu / selectstart / dragstart): be
- *   AGGRESSIVE. There is no legitimate "inserter" to protect, so we kill them
- *   in the capture phase and drop any listeners the page tries to register.
+ *   SELECTION/MENU events (contextmenu / selectstart / dragstart): no editor
+ *   functionality rides on these, so we drop them everywhere and also kill any
+ *   that slipped in via the capture phase.
  *
  *   Plus: null inline on* blockers, and force user-select via CSS.
  *
@@ -22,78 +23,43 @@
 (function () {
   "use strict";
 
-  // All events we touch (preventDefault is neutered for every one of these).
-  var BLOCKED = ["copy", "cut", "paste", "contextmenu", "selectstart", "dragstart"];
-  // Subset we fully suppress (safe to kill — no editor functionality rides on these).
+  // Clipboard blockers live on window/document; editor inserters live on the element.
+  var CLIPBOARD = ["copy", "cut", "paste"];
+  // Fully suppressed everywhere — nothing legitimate depends on these.
   var AGGRESSIVE = ["contextmenu", "selectstart", "dragstart"];
 
-  var BLOCKED_SET = Object.create(null);
-  for (var i = 0; i < BLOCKED.length; i++) BLOCKED_SET[BLOCKED[i]] = true;
+  var CLIPBOARD_SET = Object.create(null);
+  for (var c = 0; c < CLIPBOARD.length; c++) CLIPBOARD_SET[CLIPBOARD[c]] = true;
   var AGGRESSIVE_SET = Object.create(null);
   for (var a = 0; a < AGGRESSIVE.length; a++) AGGRESSIVE_SET[AGGRESSIVE[a]] = true;
 
-  function isBlocked(evt) {
+  // Is this target a "page-wide" object where blockers attach (not an editor element)?
+  function isPageWide(target) {
     try {
-      return !!(evt && typeof evt.type === "string" && BLOCKED_SET[evt.type.toLowerCase()]);
+      return (
+        target === window ||
+        target === document ||
+        target === document.documentElement ||
+        (document.body && target === document.body)
+      );
     } catch (_) {
       return false;
     }
   }
 
-  // --- 0. Timing-independent: make preventDefault() a no-op for these events ---
-  // This is the core unblock. Even a blocker that registered BEFORE our script
-  // ran can no longer cancel the copy/paste — and because we do NOT stop the
-  // event, the page's own (editor) handlers still run and insert the content.
-  try {
-    var EP = Event.prototype;
-    var origPreventDefault = EP.preventDefault;
-    EP.preventDefault = function () {
-      if (isBlocked(this)) return; // ignore attempts to cancel clipboard/selection events
-      return origPreventDefault.apply(this, arguments);
-    };
-    try {
-      EP.preventDefault.toString = function () { return origPreventDefault.toString(); };
-    } catch (_) {}
-
-    // Some blockers use the legacy `event.returnValue = false` instead.
-    var rvDesc = Object.getOwnPropertyDescriptor(EP, "returnValue");
-    if (rvDesc && rvDesc.set && rvDesc.configurable) {
-      var origRvSet = rvDesc.set;
-      Object.defineProperty(EP, "returnValue", {
-        configurable: true,
-        enumerable: rvDesc.enumerable,
-        get: rvDesc.get,
-        set: function (v) {
-          if (v === false && isBlocked(this)) return; // ignore the cancel
-          return origRvSet.call(this, v);
-        }
-      });
-    }
-  } catch (_) {}
-
-  // --- 1. Capture-phase kill, AGGRESSIVE events only ---
-  try {
-    var stop = function (e) {
-      try { e.stopImmediatePropagation(); } catch (_) {}
-    };
-    for (var j = 0; j < AGGRESSIVE.length; j++) {
-      try {
-        document.addEventListener(AGGRESSIVE[j], stop, true);
-        window.addEventListener(AGGRESSIVE[j], stop, true);
-      } catch (_) {}
-    }
-  } catch (_) {}
-
-  // --- 2. Drop page attempts to register blockers, AGGRESSIVE events only ---
-  // NOTE: we deliberately do NOT drop copy/cut/paste listeners — doing so would
-  // remove rich editors' own clipboard handlers and break paste.
+  // --- 1. Intercept registration: drop blockers, keep editor handlers ---
   try {
     var origAdd = EventTarget.prototype.addEventListener;
     if (typeof origAdd === "function") {
       EventTarget.prototype.addEventListener = function (type, listener, options) {
-        if (typeof type === "string" && AGGRESSIVE_SET[type.toLowerCase()]) {
-          return; // silently ignore selection/menu blockers
-        }
+        try {
+          var t = typeof type === "string" ? type.toLowerCase() : "";
+          // Selection / menu blockers: drop wherever they attach.
+          if (AGGRESSIVE_SET[t]) return;
+          // Clipboard blockers: drop ONLY on window/document/html/body.
+          // Editor handlers on the editable element pass through untouched.
+          if (CLIPBOARD_SET[t] && isPageWide(this)) return;
+        } catch (_) {}
         return origAdd.apply(this, arguments);
       };
       try {
@@ -104,7 +70,21 @@
     }
   } catch (_) {}
 
-  // --- 3. Null out inline handlers, repeatedly (cheap-site blockers) ---
+  // --- 2. Capture-phase kill for selection/menu (covers anything pre-registered) ---
+  try {
+    var stop = function (e) {
+      try { e.stopImmediatePropagation(); } catch (_) {}
+    };
+    for (var j = 0; j < AGGRESSIVE.length; j++) {
+      try {
+        // Use the original addEventListener so our own listeners aren't dropped.
+        (origAdd || EventTarget.prototype.addEventListener).call(document, AGGRESSIVE[j], stop, true);
+        (origAdd || EventTarget.prototype.addEventListener).call(window, AGGRESSIVE[j], stop, true);
+      } catch (_) {}
+    }
+  } catch (_) {}
+
+  // --- 3. Null out inline blockers on the page-wide objects, repeatedly ---
   function clearInline() {
     var targets = [document, document.documentElement, document.body];
     for (var k = 0; k < targets.length; k++) {
@@ -148,7 +128,7 @@
   apply();
 
   try {
-    document.addEventListener("DOMContentLoaded", apply, true);
+    (origAdd || EventTarget.prototype.addEventListener).call(document, "DOMContentLoaded", apply, true);
   } catch (_) {}
 
   // Pages may re-assign inline handlers or strip our style after load.
