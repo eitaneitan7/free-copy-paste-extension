@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "Free Copy/Paste",
+  "version": "1.0",
+  "description": "Stops any website from blocking copy, cut, paste, text selection, and right-click. For personal use.",
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "run_at": "document_start",
+      "all_frames": true,
+      "world": "MAIN"
+    }
+  ]
+}
